@@ -422,7 +422,10 @@
       }
 
       if (root.user && root.user.set && cached.user) {
-        root.user.set(cached.user, { silent: true });
+        // Live values win: the cache may predate the latest successful login check.
+        var cachedUser = Object.assign({}, cached.user);
+        delete cachedUser.authenticated;
+        root.user.set(Object.assign(cachedUser, root.user.toJSON()), { silent: true });
       }
       if (root.badge && root.badge.set && cached.badge) {
         root.badge.set(cached.badge, { silent: true });
@@ -510,6 +513,9 @@
         return populateUserForSnapshot();
       })
       .then(function () {
+        if (!root.twitchApi || !root.twitchApi.isAuthorized()) {
+          return false;
+        }
         return restoreSnapshotCacheIfCold();
       })
       .then(function (restored) {

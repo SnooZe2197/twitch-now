@@ -1029,7 +1029,7 @@
     },
     getFollowedChannelsCount: function (cb) {
       twitchApi.send("follows", { first: 1 }, function (err, res) {
-        if (err || !res || !res.total) {
+        if (err || !res || typeof res.total == "undefined") {
           return cb(err || new Error("No Total channels"));
         }
         return cb(null, parseInt(res.total));
@@ -1048,16 +1048,19 @@
         return cb(null, res.data, res.pagination.cursor);
       })
     },
-    update: function () {
+    update: function (query, opts, callback) {
       var self = this;
+      callback = typeof callback == "function" ? callback : $.noop;
+
       if (self.updating) {
-        return;
+        return callback();
       }
       self.updating = true;
       self.getFollowedChannelsCount(function (err, count) {
         if (err) {
           self.updating = false;
-          return self.trigger("error", "api");
+          self.trigger("error", "api");
+          return callback(err);
         }
         let fns = [];
         var requestCount = Math.ceil(count / 100);
@@ -1076,6 +1079,7 @@
               fns = _.flatten(fns);
               self.reset(fns, { silent: true });
               self.trigger("update");
+              callback(null);
             }
           })
         }
@@ -1129,21 +1133,14 @@
         this.trigger("error", "auth");
       }
     },
-    update: function () {
+    update: function (query, opts, callback) {
       var self = this;
       var channels = [];
+      callback = typeof callback == "function" ? callback : $.noop;
 
-      function getFollowedChannelsCount(cb) {
-        twitchApi.send("follows", {}, function (err, res) {
-          if (err || !res || !res.total) {
-            return cb(err || new Error("No Total channels"));
-          }
-          return cb(null, parseInt(res.total));
-        })
-      }
-
-      function getFollowedChannels(count, cb) {
-        twitchApi.send("follows", { first: 100 }, function (err, res) {
+      function getFollowedChannels(page, cb) {
+        var request = page ? { first: 100, after: page } : { first: 100 };
+        twitchApi.send("follows", request, function (err, res) {
           if (err || !res || !res.data) {
             return cb(err || new Error("No Total channels"));
           }
@@ -1158,30 +1155,32 @@
           });
           channels = channels.concat(res.data);
 
-          return cb(null);
+          return cb(null, res.pagination && res.pagination.cursor);
         })
       }
 
-      getFollowedChannelsCount(function (err, count) {
-        var fns = [];
-        var limit = 4;
-        var requestCount = Math.ceil(count / 100);
+      function finish() {
+        self.reset(channels, { silent: true });
+        //merge with stored notification preferences
+        self.set(self.loadFromStorage(), { add: false, remove: false, merge: true, silent: true });
+        self.trigger("update");
+        callback(null);
+      }
 
-        for (var i = 0; i < requestCount; i++) {
-          fns.push(getFollowedChannels.bind(null, i));
-        }
-
-        async.parallelLimit(fns, limit, function (err, results) {
+      function loadNext(page) {
+        getFollowedChannels(page, function (err, cursor) {
           if (err) {
-            return self.trigger("error", "api");
-          } else {
-            self.reset(channels, { silent: true });
-            //merge with stored notification preferences
-            self.set(self.loadFromStorage(), { add: false, remove: false, merge: true, silent: true });
-            self.trigger("update");
+            self.trigger("error", "api");
+            return callback(err);
           }
+          if (cursor) {
+            return loadNext(cursor);
+          }
+          finish();
         })
-      });
+      }
+
+      loadNext();
     }
   })
 

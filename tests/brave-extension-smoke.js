@@ -20,6 +20,7 @@ const port = Number(process.env.BRAVE_DEBUG_PORT || 9335);
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "twitch-now-brave-profile-"));
 const fakeToken = "smoke-token";
 const verbose = process.env.SMOKE_VERBOSE === "1";
+let rejectToken = false;
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -163,6 +164,19 @@ function twitchResponseFor(url) {
     };
   }
 
+  if (parsed.pathname === "/helix/channels/followed") {
+    return {
+      total: 1,
+      data: [{
+        broadcaster_id: "1",
+        broadcaster_login: "caedrel",
+        broadcaster_name: "Caedrel",
+        followed_at: "2026-07-06T09:00:00Z"
+      }],
+      pagination: {}
+    };
+  }
+
   if (parsed.pathname === "/helix/games/top") {
     return {
       data: [{
@@ -191,6 +205,8 @@ function launchBrave() {
     "--disable-background-networking",
     "--disable-sync",
     "--disable-features=BraveRewards,BraveWallet",
+    // Requests sent before the mocks are attached must never reach the real Twitch API.
+    "--host-resolver-rules=MAP api.twitch.tv ~NOTFOUND",
     `--disable-extensions-except=${rootDir}`,
     `--load-extension=${rootDir}`,
     "about:blank"
@@ -273,12 +289,15 @@ async function connectClient() {
   });
 
   client.on("Fetch.requestPaused", async (params, sessionId) => {
-    const body = twitchResponseFor(params.request.url);
+    const rejected = rejectToken && new URL(params.request.url).hostname === "api.twitch.tv";
+    const body = rejected
+      ? { error: "Unauthorized", status: 401, message: "Invalid OAuth token" }
+      : twitchResponseFor(params.request.url);
     try {
       if (body) {
         await client.send("Fetch.fulfillRequest", {
           requestId: params.requestId,
-          responseCode: 200,
+          responseCode: rejected ? 401 : 200,
           responseHeaders: [
             { name: "Content-Type", value: "application/json; charset=utf-8" },
             { name: "Access-Control-Allow-Origin", value: "*" }
@@ -330,12 +349,16 @@ async function openDebugPage(client, extensionId) {
 }
 
 async function requestSnapshot(client, sessionId) {
+  return requestRpc(client, sessionId, "GET_SNAPSHOT", {});
+}
+
+async function requestRpc(client, sessionId, command, payload) {
   return evaluate(client, sessionId, `
     new Promise((resolve) => {
       chrome.runtime.sendMessage({
         type: "TN_RPC",
-        command: "GET_SNAPSHOT",
-        payload: {}
+        command: ${JSON.stringify(command)},
+        payload: ${JSON.stringify(payload)}
       }, (response) => {
         resolve({
           lastError: chrome.runtime.lastError && chrome.runtime.lastError.message || "",
@@ -444,6 +467,32 @@ async function run() {
     assert.strictEqual(state.userName, "Snooze7928", "user should be restored from Twitch users response");
     assert.ok(state.followingLength > 0, "following collection should be populated");
     assert.ok(state.logSummary.recentOffscreenReuse < 10, "debug logging should not cause an offscreen reuse loop");
+
+    rejectToken = true;
+    await requestRpc(client, inspectPage.sessionId, "COLLECTION_UPDATE", { name: "following" });
+    await delay(500);
+    const rejectedResult = await requestSnapshot(client, inspectPage.sessionId);
+    const rejectedSnapshot = rejectedResult.response && rejectedResult.response.snapshot || {};
+    const storedToken = await evaluate(client, inspectPage.sessionId, `
+      Promise.all([
+        chrome.storage.sync.get("oauth2_twitch"),
+        chrome.storage.local.get("oauth2_twitch_cache")
+      ]).then(([sync, local]) => ({
+        sync: !!JSON.parse(sync.oauth2_twitch || "{}").accessToken,
+        local: !!local.oauth2_twitch_cache
+      }))
+    `);
+    const rejectedState = {
+      authorized: rejectedSnapshot.auth && rejectedSnapshot.auth.authorized,
+      followingLength: rejectedSnapshot.collections.following.items.length,
+      storedToken
+    };
+    logJson("rejectedState", rejectedState);
+    assert.deepStrictEqual(rejectedState, {
+      authorized: false,
+      followingLength: 0,
+      storedToken: { sync: false, local: false }
+    }, "a token rejected by Twitch should log the user out");
 
     client.close();
   } finally {

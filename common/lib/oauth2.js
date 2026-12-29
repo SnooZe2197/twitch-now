@@ -1,7 +1,8 @@
 (function () {
   var root = this;
   var that = {};
-  var isFirefox = !!root.browser;
+  // Recent Chromium versions also expose `browser`, so it cannot identify Firefox.
+  var isFirefox = /firefox|iceweasel/i.test(root.navigator && root.navigator.userAgent || "");
   var _browser = isFirefox ? root.browser : chrome;
 
   function noop() {
@@ -553,6 +554,10 @@
     delete data.expiresIn;
     delete data.tokenType;
     delete data.scope;
+    // Otherwise the cached copy would bring the cleared token back.
+    if (_browser.storage && _browser.storage.local && _browser.storage.local.remove) {
+      _browser.storage.local.remove("oauth2_twitch_cache", noop);
+    }
     this.set(data);
   }
 

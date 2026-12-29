@@ -5,7 +5,8 @@
     , FIREFOX = "firefox"
     ;
 
-  var isFirefox = !!root.browser;
+  // Recent Chromium versions also expose `browser`, so it cannot identify Firefox.
+  var isFirefox = /firefox|iceweasel/i.test(root.navigator && root.navigator.userAgent || "");
   var _browser = chrome;
 
   var that = {};

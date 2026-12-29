@@ -456,8 +456,9 @@ function createPopupSandbox(snapshotResponse) {
   return sandbox;
 }
 
-function createOAuthSandbox(syncValue, localValue) {
+function createOAuthSandbox(syncValue, localValue, globals) {
   const sandbox = {
+    ...globals,
     console,
     localStorage: {},
     twitchNowDebugLog: { log() {} },
@@ -523,6 +524,17 @@ function testOAuthEmptySyncFallsBackToLocalToken() {
   const adapter = createOAuthAdapter(sandbox);
 
   assert.strictEqual(adapter.getAccessToken(), "local-token");
+  assert.strictEqual(adapter.isReady(), true);
+}
+
+function testOAuthReadsChromeStorageWhenChromiumExposesBrowser() {
+  const sandbox = createOAuthSandbox(JSON.stringify({ accessToken: "sync-token" }), null, {
+    browser: { runtime: {} },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36" }
+  });
+  const adapter = createOAuthAdapter(sandbox);
+
+  assert.strictEqual(adapter.getAccessToken(), "sync-token");
   assert.strictEqual(adapter.isReady(), true);
 }
 
@@ -618,9 +630,137 @@ async function testRefreshSnapshotUsesCacheBeforeNetwork() {
   assert.strictEqual(sandbox.__followingUpdateCount(), 0);
 }
 
+async function testSnapshotCacheDoesNotOverrideLiveAuthentication() {
+  const sandbox = createOffscreenSandbox({ accessToken: "valid-token" });
+  sandbox.__storageData.session.tn_last_snapshot = {
+    user: { authenticated: false, name: "Snooze7928" },
+    collections: {}
+  };
+  loadScript("common/lib/offscreen-rpc.js", sandbox);
+
+  await sandbox.__twitchNowOffscreenRpcTest.prepareSnapshotState({ refreshIfEmpty: false });
+
+  assert.strictEqual(sandbox.user.get("authenticated"), true);
+  assert.strictEqual(sandbox.user.get("name"), "Snooze7928");
+}
+
+async function testSnapshotCacheIsNotRestoredWhenLoggedOut() {
+  const sandbox = createOffscreenSandbox(null);
+  sandbox.__storageData.session.tn_last_snapshot = {
+    user: { authenticated: true, name: "Snooze7928" },
+    collections: { following: { items: [{ _id: "stream-1" }] } }
+  };
+  loadScript("common/lib/offscreen-rpc.js", sandbox);
+
+  await sandbox.__twitchNowOffscreenRpcTest.prepareSnapshotState({ refreshIfEmpty: true });
+
+  assert.strictEqual(sandbox.following.length, 0);
+}
+
+function testOAuthClearRemovesCachedToken() {
+  const sandbox = createOAuthSandbox("{}", { accessToken: "local-token" });
+  const removed = [];
+  sandbox.chrome.storage.local.remove = (key) => removed.push(key);
+  const adapter = createOAuthAdapter(sandbox);
+
+  adapter.clearAccessToken();
+
+  assert.strictEqual(adapter.hasAccessToken(), false);
+  assert.deepStrictEqual(removed, ["oauth2_twitch_cache"]);
+}
+
+function createTwitchApiSandbox(response) {
+  const oauth = Object.assign(createEvents(), {
+    token: "old-token",
+    isReady: () => true,
+    ready() {},
+    get() { return { accessToken: this.token }; },
+    getAccessToken() { return this.token; },
+    clearAccessToken() {
+      this.token = "";
+      this.trigger("OAUTH2_TOKEN");
+    }
+  });
+  const sandbox = {
+    __OFFSCREEN_BACKGROUND__: true,
+    console,
+    URL,
+    Headers,
+    Request,
+    twitchOauth: oauth,
+    utils: { getConstants: () => ({ twitchApi: { client_id: "client" } }) },
+    _: createUnderscore(),
+    Backbone: createBackbone(),
+    beforeResponse() {},
+    fetch: async () => {
+      sandbox.beforeResponse();
+      return new Response(JSON.stringify(response), { status: response.status });
+    }
+  };
+  sandbox.$ = {
+    noop() {},
+    extend(...args) {
+      if (args[0] === true) args.shift();
+      return Object.assign(...args);
+    },
+    ajax: () => ({
+      fail(callback) {
+        sandbox.beforeResponse();
+        callback({ status: response.status, responseJSON: response });
+        return { done() {} };
+      }
+    })
+  };
+  loadScript("common/lib/twitch-api.js", sandbox);
+  sandbox.twitchApi.token = "old-token";
+  return sandbox;
+}
+
+async function testRejectedTokenWithoutRefreshTokenIsRevoked() {
+  const invalid = { error: "Unauthorized", status: 401, message: "Invalid OAuth token" };
+  const calls = {
+    user: (api, callback) => api.getUserName(callback),
+    streams: (api, callback) => api.send("streams", {}, callback)
+  };
+
+  for (const name of Object.keys(calls)) {
+    const sandbox = createTwitchApiSandbox(invalid);
+    const err = await new Promise((resolve) => calls[name](sandbox.twitchApi, resolve));
+    assert.strictEqual(err.status, 401, name);
+    assert.strictEqual(sandbox.twitchApi.isAuthorized(), false, name);
+    assert.strictEqual(sandbox.twitchOauth.token, "", name);
+
+    // A late 401 for the previous token must not log out a fresh session.
+    const relogged = createTwitchApiSandbox(invalid);
+    relogged.beforeResponse = () => {
+      relogged.twitchOauth.token = "new-token";
+      relogged.twitchApi.token = "new-token";
+    };
+    await new Promise((resolve) => calls[name](relogged.twitchApi, resolve));
+    assert.strictEqual(relogged.twitchApi.token, "new-token", name);
+  }
+}
+
+async function testMissingScopeDoesNotRevokeToken() {
+  const sandbox = createTwitchApiSandbox({
+    error: "Unauthorized", status: 401, message: "Missing scope: user:read:follows"
+  });
+  await new Promise((resolve) => sandbox.twitchApi.send("streams", {}, resolve));
+  assert.strictEqual(sandbox.twitchApi.token, "old-token");
+}
+
 function testAppStartupTokenPathRefreshesFollowingLikeUpstream() {
   const source = fs.readFileSync(path.join(rootDir, "common/lib/app.js"), "utf8");
   assert.match(source, /twitchOauth\.hasAccessToken\(\)[\s\S]*following\.suppressNextNotification = true;[\s\S]*following\.update\(\);/);
+}
+
+function testNotificationsUseCurrentFollowedChannelsEndpointAndRpcCallback() {
+  const apiSource = fs.readFileSync(path.join(rootDir, "common/lib/twitch-api.js"), "utf8");
+  const appSource = fs.readFileSync(path.join(rootDir, "common/lib/app.js"), "utf8");
+
+  assert.ok(apiSource.includes('url : "/channels/followed?user_id=:user_id"'));
+  assert.match(apiSource, /methodName == "follows"[\s\S]*f\.to_id = f\.broadcaster_id;[\s\S]*f\.to_login = f\.broadcaster_login;[\s\S]*f\.to_name = f\.broadcaster_name;/);
+  assert.match(appSource, /var NotificationSettings = Backbone\.Collection\.extend\(\{[\s\S]*update: function \(query, opts, callback\)[\s\S]*callback = typeof callback == "function" \? callback : \$\.noop;[\s\S]*callback\(null\);/);
 }
 
 function testOffscreenReadyWaitsForPreparedSnapshot() {
@@ -821,12 +961,19 @@ async function run() {
   const tests = [
     testOffscreenBridgePreservesNativeSendResponse,
     testOAuthEmptySyncFallsBackToLocalToken,
+    testOAuthReadsChromeStorageWhenChromiumExposesBrowser,
     testOAuthEmptyAccessTokenIsNotAuthorized,
     testOffscreenSnapshotRehydratesAuthAndFollowing,
     testGetSnapshotUsesLiveStateWithoutRefresh,
     testSnapshotCacheRestoresColdOffscreenBeforeRefresh,
     testRefreshSnapshotUsesCacheBeforeNetwork,
+    testSnapshotCacheDoesNotOverrideLiveAuthentication,
+    testSnapshotCacheIsNotRestoredWhenLoggedOut,
+    testOAuthClearRemovesCachedToken,
+    testRejectedTokenWithoutRefreshTokenIsRevoked,
+    testMissingScopeDoesNotRevokeToken,
     testAppStartupTokenPathRefreshesFollowingLikeUpstream,
+    testNotificationsUseCurrentFollowedChannelsEndpointAndRpcCallback,
     testOffscreenReadyWaitsForPreparedSnapshot,
     testCollectionUpdateSnapshotCanBeSavedAndRestored,
     testCollectionUpdatePersistsSnapshotBeforeRpcCompletes,

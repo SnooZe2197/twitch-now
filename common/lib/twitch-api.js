@@ -18,6 +18,11 @@
     return !!tokenData.refreshToken;
   }
 
+  // Twitch also answers 401 for reasons unrelated to token validity (missing scope...).
+  function isInvalidTokenResponse(status, data) {
+    return status == 401 && /invalid (oauth|access) token/i.test(data && data.message || "");
+  }
+
   function waitForOAuthReady(callback) {
     if (!twitchOauth.ready || twitchOauth.isReady()) {
       return false;
@@ -118,6 +123,15 @@
     }
   }
 
+  // Drops a token rejected by Twitch, unless a new login replaced it in the meantime.
+  TwitchApi.prototype.revokeRejectedToken = function (rejectedToken, source){
+    if ( !rejectedToken || this.token !== rejectedToken ) {
+      return;
+    }
+    debugLog("token.rejected", { source: source });
+    this.revoke();
+  }
+
   TwitchApi.prototype.getRequestParams = function (){
     return {
       timeout : this.timeout,
@@ -183,6 +197,8 @@
     console.log('userName: ' + userName)
     if ( userName ) return cb(null, userName);
 
+    var requestToken = _self.token;
+
     $.ajax($.extend(true, req, _self.getRequestParams()))
       .fail(function (xhr){
         logAjaxFailure("user.fail", xhr, {
@@ -204,11 +220,10 @@
             return _self.getUserName(cb, false);
           });
         }
-        if ( xhr.status == 401 && canRefreshToken() ) {
-          debugLog("user.revoke.after401");
-          _self.revoke();
+        if ( xhr.status == 401 ) {
+          _self.revokeRejectedToken(requestToken, "user");
         }
-        return cb(err);
+        return cb($.extend({status: xhr.status}, err));
       })
       .done(function (res){
         debugLog("user.done", {
@@ -257,6 +272,7 @@
       requestOpts.url = requestOpts.url.replace(/:user_id/, _self.userId);
       requestOpts = $.extend(true, requestOpts, {data: opts}, _self.getRequestParams());
 
+      var requestToken = _self.token;
       var url = new URL(requestOpts.url);
 
       if ( requestOpts.type == "GET" && requestOpts.data ) {
@@ -325,6 +341,9 @@
               return {};
             })
             .then(function (data) {
+              if ( isInvalidTokenResponse(res.status, data) ) {
+                _self.revokeRejectedToken(requestToken, methodName);
+              }
               cb({err: "http", status: res.status, data: data});
             });
         }
@@ -333,6 +352,17 @@
           return cb(null, res);
         }
         res.json().then(function (data){
+
+          if ( methodName == "follows" && data.data && data.data.length ) {
+            data.data = data.data.map(function (f) {
+              if ( f.broadcaster_id && !f.to_id ) {
+                f.to_id = f.broadcaster_id;
+                f.to_login = f.broadcaster_login;
+                f.to_name = f.broadcaster_name;
+              }
+              return f;
+            });
+          }
 
           if ( /^(streams|searchStreams|followed)$/.test(methodName) ) {
             if ( data.data && data.data.length ) {
@@ -419,7 +449,7 @@
   methods.follows = function (){
     return {
       type: "GET",
-      url : "/users/follows?from_id=:user_id"
+      url : "/channels/followed?user_id=:user_id"
     }
   }
 
